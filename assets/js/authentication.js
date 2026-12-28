@@ -7,6 +7,7 @@ const AUTH_APPLICATION_SCOPES = [
     'user-modify-playback-state',
     'user-library-read',
     'user-read-playback-state',
+    'user-read-recently-played',
 ];
 
 /**
@@ -82,9 +83,19 @@ function auth_set_client_id(id) {
     localStorage.setItem('client_id', id.trim());
 }
 
+/**
+ * Returns whether the stored tokens were granted before the application started asking for more permissions.
+ * Refreshing such a token keeps its old permissions, so the user has to connect again.
+ *
+ * @returns {Boolean}
+ */
+function auth_has_outdated_scopes() {
+    return !!auth_get_refresh_token() && localStorage.getItem('auth_scopes') !== AUTH_APPLICATION_SCOPES.join(' ');
+}
+
 function auth_clear_all() {
     _auth_access_token_cache = undefined;
-    ['client_id', 'access_token', 'refresh_token', 'last_connection_at', 'auth_hash', 'code_verifier'].forEach(
+    ['client_id', 'access_token', 'refresh_token', 'last_connection_at', 'auth_hash', 'code_verifier', 'auth_scopes'].forEach(
         (key) => localStorage.removeItem(key)
     );
 }
@@ -155,7 +166,7 @@ async function auth_generate_code_challenge(verifier) {
  * Step 1: Redirects the user to the Spotify OAuth page using Authorization Code + PKCE flow.
  */
 async function auth_connect_spotify() {
-    const integrity = auth_get_hash(60);
+    const integrity = auth_get_hash(600);
     const callback_uri = encodeURIComponent(location.origin + location.pathname);
     const scopes = encodeURIComponent(AUTH_APPLICATION_SCOPES.join(' '));
 
@@ -206,6 +217,7 @@ async function auth_parse_connection_parameters() {
         const data = await response.json();
         auth_set_access_token(data.access_token, Date.now() + data.expires_in * 1000);
         if (data.refresh_token) auth_set_refresh_token(data.refresh_token);
+        localStorage.setItem('auth_scopes', AUTH_APPLICATION_SCOPES.join(' '));
         localStorage.setItem('last_connection_at', Date.now().toString());
     } catch {
         // Token exchange failed silently; user will need to reconnect manually

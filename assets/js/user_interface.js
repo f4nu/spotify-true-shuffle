@@ -12,7 +12,7 @@ function ui_render_connect_button(tag, enabled) {
 }
 
 /**
- * Renders the "Shuffle & Play" button in the main application with the specified tag and enabled.
+ * Renders the shuffle button in the main application with the specified tag and enabled.
  *
  * @param {String} tag
  * @param {Boolean} enabled
@@ -22,22 +22,6 @@ function ui_render_play_button(tag, enabled = true) {
     button.innerText = tag;
     button.disabled = !enabled;
     button.classList[enabled ? 'remove' : 'add']('disabled');
-}
-
-/**
- * Renders the "Save Results" button in the main application with the specified tag, enabled and display.
- *
- * @param {String} tag
- * @param {Boolean} enabled
- * @param {Boolean} display
- */
-function ui_render_save_button(tag, enabled = true, display = true) {
-    const button = document.getElementById('save_results');
-    button.innerText = tag;
-    button.disabled = !enabled;
-    button.classList[enabled ? 'remove' : 'add']('disabled');
-    button.display = !display;
-    button.style.display = display ? '' : 'none';
 }
 
 /**
@@ -52,20 +36,45 @@ function ui_render_application_message(content, enabled = true) {
     text.setAttribute('style', enabled ? '' : 'display: none');
 }
 
-function ui_render_queued_songs(songs, is_premium) {
-    // Render the queued tracks into the results container
+/**
+ * Renders a line that says which listening history the history based modes work from.
+ *
+ * @param {{imported: Object=, logged: Number}} summary
+ */
+function ui_render_history_summary({ imported, logged }) {
+    const parts = [];
+    if (imported)
+        parts.push(
+            `${imported.plays.toLocaleString()} plays imported, up to ${new Date(imported.until).toLocaleDateString()}`
+        );
+    parts.push(`${logged.toLocaleString()} plays logged by this browser`);
+    document.getElementById('history_summary').innerText = parts.join(' · ');
+}
+
+/**
+ * Renders the shuffled songs, along with their plays if a history lookup is given.
+ *
+ * @param {Array} songs
+ * @param {Function=} get_plays
+ */
+function ui_render_shuffled_songs(songs, get_plays) {
+    // Render the shuffled tracks into the results container
     document.getElementById('shuffle_results').innerHTML = songs
-        .map(({ id, index, name, artists, image, release_date }) => {
-            const [year, month, day] = release_date.split('-');
-            const released_on = `${MONTH_NAMES[month - 1]} ${day}, ${year}`;
+        .map((song, position) => {
+            const { id, name, artists, image } = song;
+            let plays = '';
+            if (get_plays) {
+                const { count, last } = get_plays(song);
+                plays = count ? ` - Played ${count}x, last ${new Date(last).toLocaleDateString()}` : ' - Never played';
+            }
             return `
                 <div class="row mt-3">
-                    <div track-id="${id}" class="song-element ${is_premium ? 'playable' : ''}">
-                        ${image ? `<img class="song-image" src="${image}" />` : ''}
+                    <div track-id="${id}" class="song-element">
+                        ${image ? `<img class="song-image" loading="lazy" src="${image}" />` : ''}
                         <p class="song-title">
-                            #${index + 1} - ${name}
+                            #${position + 1} - ${escape_html(name)}
                             <br />
-                            <strong class="song-subtitle">${artists.join(', ')} - Released On ${released_on}</strong>
+                            <strong class="song-subtitle">${escape_html(artists.join(', '))}${plays}</strong>
                         </p>
                         <div class="song-action-play"></div>
                     </div>

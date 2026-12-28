@@ -163,6 +163,20 @@ body {
     font-weight: 600
 }
 
+.history-message {
+    color: rgba(255, 255, 255, 0.7);
+    font-family: 'Poppins';
+    font-size: 0.8rem;
+    margin-bottom: 0.25rem;
+}
+
+.history-message a,
+.history-import {
+    color: white;
+    cursor: pointer;
+    text-decoration: underline;
+}
+
 .song-title {
     color: black;
     font-size: 1.3rem;

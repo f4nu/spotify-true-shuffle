@@ -2,6 +2,7 @@ async function SpotifyAPI(token) {
     // Initialize the object for containing the Spotify API properties and methods
     const instance = {
         _with_pagination: null,
+        _fetch: null,
         _api_request: null,
         _parse_track: null,
         _cache: {
@@ -20,14 +21,16 @@ async function SpotifyAPI(token) {
         get_devices: null,
         get_playlists: null,
         get_liked_tracks: null,
+        get_recently_played: null,
         create_playlist: null,
         get_playlist_tracks: null,
         set_playback_shuffle: null,
         set_playlist_tracks: null,
+        set_playlist_description: null,
     };
 
-    // Define the method for making API requests to Spotify API
-    instance._api_request = async ({ method = 'GET', endpoint, body, timeout = 15, json = true }) => {
+    // Define the method for performing a single HTTP request to Spotify API
+    instance._fetch = async ({ method, endpoint, body, timeout }) => {
         // Destructure the required constants
         const { API_BASE, TOKEN } = instance._constants;
 
@@ -37,7 +40,7 @@ async function SpotifyAPI(token) {
 
         // Perform the fetch request to Spotify API
         const { signal } = controller;
-        let response = await fetch(`${API_BASE}${endpoint}`, {
+        const response = await fetch(`${API_BASE}${endpoint}`, {
             method,
             headers: {
                 authorization: `Bearer ${TOKEN}`,
@@ -45,17 +48,42 @@ async function SpotifyAPI(token) {
             },
             body,
             signal,
-        });
+        }).finally(() => clearTimeout(_timeout));
         log('SPOTIFY_API', `${response.status} ${method} ${endpoint}`);
+        return response;
+    };
+
+    // Define the method for making API requests to Spotify API, which throws if Spotify refuses the request
+    instance._api_request = async ({ method = 'GET', endpoint, body, timeout = 15, json = true }) => {
+        let response = await instance._fetch({ method, endpoint, body, timeout });
+
+        // Renew the access token once if it has expired since the page was loaded
+        if (response.status === 401) {
+            const token = await auth_refresh_access_token();
+            if (token) {
+                instance._constants.TOKEN = token;
+                response = await instance._fetch({ method, endpoint, body, timeout });
+            }
+        }
+
+        // Wait as long as Spotify asks for when it is rate limiting us, unless that is unreasonably long
+        for (let i = 0; i < 3 && response.status === 429; i++) {
+            const seconds = parseInt(response.headers.get('retry-after')) || 5;
+            if (seconds > 60) break;
+            await async_wait(seconds * 1000);
+            response = await instance._fetch({ method, endpoint, body, timeout });
+        }
+
+        if (!response.ok) {
+            const reason = await response
+                .json()
+                .then(({ error }) => error?.message)
+                .catch(() => '');
+            throw new Error(`Spotify answered ${response.status}${reason ? `: ${reason}` : ''}`);
+        }
 
         // Resolve the response as a JSON object if specified by caller
-        if (json) response = await response.json();
-
-        // Clear the timeout to prevent the abort controller from triggering
-        clearTimeout(_timeout);
-
-        // Return the final response object
-        return response;
+        return json ? response.json() : response;
     };
 
     // Define the method for performing pagination based operations
@@ -84,7 +112,8 @@ async function SpotifyAPI(token) {
     };
 
     // Define a method for parsing a track object
-    instance._parse_track = ({ track, added_by }, index) => ({
+    // Playlists hold their track under "item", which used to be "track" and still is for liked songs
+    instance._parse_track = ({ item, track = item, added_by }, index) => ({
         index,
         id: track?.id,
         uri: track?.uri,
@@ -92,8 +121,7 @@ async function SpotifyAPI(token) {
         local: track?.uri?.startsWith('spotify:local:'),
         image: track?.album?.images?.[0]?.url,
         artists: track?.artists?.map?.(({ name }) => name),
-        release_date: track?.album?.release_date,
-		added_by_id: added_by?.id,
+        added_by_id: added_by?.id,
     });
 
     // Define the method for retrieving the user's profile
@@ -152,7 +180,10 @@ async function SpotifyAPI(token) {
 
         // Convert the devices array to an object
         instance._cache.playlists = {};
-        playlists.forEach((playlist) => {
+        playlists.filter(Boolean).forEach((playlist) => {
+            // The number of songs is under "items", which used to be "tracks"
+            playlist.total = (playlist.items ?? playlist.tracks)?.total ?? 0;
+
             // Add a property called 'me' which will signify if the owner is self
             playlist.owner.me = playlist.owner.id === instance._cache.profile.id;
             instance._cache.playlists[playlist.id] = playlist;
@@ -215,8 +246,7 @@ async function SpotifyAPI(token) {
         // Check and resolve from memory cache if available
         if (cache && instance._cache.tracks[playlist_id]) return instance._cache.tracks[playlist_id];
 
-        // Retrieve the playlist object
-        const playlist = instance._cache.playlists[playlist_id];
+        // Retrieve the playlist items with pagination
         const tracks = await instance._with_pagination({
             limit,
             delay,
@@ -224,11 +254,11 @@ async function SpotifyAPI(token) {
             request: async ({ limit, offset }) => {
                 // Retrieve the tracks for this props request
                 const tracks = await instance._api_request({
-                    endpoint: `/playlists/${playlist.id}/tracks?limit=${limit}&offset=${offset}`,
+                    endpoint: `/playlists/${playlist_id}/items?limit=${limit}&offset=${offset}`,
                 });
 
                 // Invoke the progress callback if one is specified
-                if (typeof on_progress == 'function') on_progress(offset + limit, playlist.tracks.total);
+                if (typeof on_progress == 'function') on_progress(offset + limit, tracks.total);
 
                 // Return the tracks
                 return tracks;
@@ -296,13 +326,10 @@ async function SpotifyAPI(token) {
         // Destructure the required parameters from the options object
         const { description, public } = options;
 
-        // Retrieve the user profile as it is required for this endpoint
-        const { id } = await instance.get_profile();
-
-        // Make an API request to Spotify to play the specified tracks
+        // Make an API request to Spotify to create the playlist
         return await instance._api_request({
             method: 'POST',
-            endpoint: `/users/${id}/playlists`,
+            endpoint: '/me/playlists',
             body: JSON.stringify({
                 name,
                 description,
@@ -311,22 +338,41 @@ async function SpotifyAPI(token) {
         });
     };
 
+    // Define the method for retrieving the latest plays, of which Spotify returns 50 at most
+    instance.get_recently_played = async () => {
+        const { items } = await instance._api_request({
+            endpoint: '/me/player/recently-played?limit=50',
+        });
+        return items;
+    };
+
+    // Define the method for updating a playlist's description
+    instance.set_playlist_description = async (playlist_id, description) => {
+        await instance._api_request({
+            method: 'PUT',
+            endpoint: `/playlists/${playlist_id}`,
+            json: false,
+            body: JSON.stringify({ description }),
+        });
+    };
+
     // Define the method for setting/updating a playlist's tracks
-    instance.set_playlist_tracks = async (playlist_id, track_uris) => {
+    instance.set_playlist_tracks = async (playlist_id, track_uris, on_progress) => {
         const chunk_size = 100;
 
         // PUT the first chunk — this replaces the playlist's existing tracks
         await instance._api_request({
             method: 'PUT',
-            endpoint: `/playlists/${playlist_id}/tracks`,
+            endpoint: `/playlists/${playlist_id}/items`,
             body: JSON.stringify({ uris: track_uris.slice(0, chunk_size) }),
         });
 
         // POST remaining chunks one at a time — each appends to the playlist
         for (let i = chunk_size; i < track_uris.length; i += chunk_size) {
+            if (typeof on_progress == 'function') on_progress(i, track_uris.length);
             await instance._api_request({
                 method: 'POST',
-                endpoint: `/playlists/${playlist_id}/tracks`,
+                endpoint: `/playlists/${playlist_id}/items`,
                 body: JSON.stringify({ uris: track_uris.slice(i, i + chunk_size) }),
             });
         }

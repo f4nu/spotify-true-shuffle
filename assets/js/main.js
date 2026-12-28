@@ -1,124 +1,124 @@
 let SPOTIFY_API; // Globally stores the Spotify API instance
-let SHUFFLE_MAX_BATCH_SAMPLE_SIZE = 50; // The sample size for batch shuffling of tracks
-let RECENT_SPOTIFY_PLAYBACK_PLAYLIST_ID; // Caches the playlist id of the most recently shuffled playlist
-let RECENT_SPOTIFY_SHUFFLED_TRACKS = []; // Caches the most recently shuffled tracks from Spotify
+const TARGET_PLAYLIST_NAME = 'True Shuffle'; // The one playlist that every shuffle overwrites
+const TARGET_PLAYLIST_MAX_TRACKS = 10_000; // The most tracks Spotify allows in a playlist
 const ARE_CREATED_PLAYLISTS_PUBLIC = false; // Determines whether created playlists are public or not by True Shuffle
 
-// UI Buttons active text tags
-const UI_BUTTONS_TAGS = {
-    SHUFFLE: 'Reshuffle',
-    SAVE: 'Save To New Playlist',
-};
-
 /**
- * Retrieves and shuffles the selected playlist, displaying results without starting playback.
+ * Returns the playlist that shuffles are written to, if it exists.
+ * It is remembered by id so that it can be renamed, and found by name on a browser that has not used it yet.
+ *
+ * @returns {Object=}
  */
-async function shuffle_only() {
-    const playlist_id = document.getElementById('choose_playlist').value;
-    const alt_shuffle = document.getElementById('alt-shuffle').checked;
-
-    ui_render_application_message('');
-
-    let songs;
-    try {
-        ui_render_play_button('Retrieving Songs...', false);
-        if (playlist_id === SPOTIFY_API._constants.LIKED_SONGS_PLAYLIST_ID) {
-            songs = await SPOTIFY_API.get_liked_tracks({
-                on_progress: (progress, total) => {
-                    ui_render_play_button(`Retrieving Songs... [${progress} / ${total}]`, false);
-                },
-            });
-        } else {
-            songs = await SPOTIFY_API.get_playlist_tracks(playlist_id, {
-                on_progress: (progress, total) => {
-                    ui_render_play_button(`Retrieving Songs... [${progress} / ${total}]`, false);
-                },
-            });
-        }
-
-        songs = songs.filter((song) => !song.local);
-
-        if (songs.length === 0) {
-            log('ERROR', 'No songs to shuffle.');
-            ui_render_play_button(UI_BUTTONS_TAGS.SHUFFLE, true);
-            alert('No songs to shuffle. Please select a different playlist.');
-            return;
-        }
-    } catch (error) {
-        log('ERROR', 'Failed to retrieve songs.');
-        alert('Failed to retrieve songs from Spotify. Refresh the page to try again.');
-        return console.log(error);
-    }
-
-    ui_render_play_button('Shuffling Songs...', false);
-    const size = Math.max(SHUFFLE_MAX_BATCH_SAMPLE_SIZE, Math.ceil(songs.length / 10));
-    const shuffled = songs.length <= 10 ? swap_shuffle(songs) : batch_swap_shuffle(songs, size);
-
-    const results = alt_shuffle
-        ? get_spread_batch_no_adjacent(shuffled, shuffled.length, size)
-        : get_spread_batch(shuffled, shuffled.length, size);
-
-    RECENT_SPOTIFY_SHUFFLED_TRACKS = results;
-    RECENT_SPOTIFY_PLAYBACK_PLAYLIST_ID = playlist_id;
-
-    ui_render_queued_songs(results, false);
-    ui_render_play_button(UI_BUTTONS_TAGS.SHUFFLE, true);
-    ui_render_save_button(UI_BUTTONS_TAGS.SAVE, true);
+function find_target_playlist() {
+    const owned = Object.values(SPOTIFY_API._cache.playlists).filter(({ owner }) => owner.me);
+    const target_id = localStorage.getItem('target_playlist_id');
+    return owned.find(({ id }) => id === target_id) || owned.find(({ name }) => name === TARGET_PLAYLIST_NAME);
 }
 
 /**
- * Saves the most recently shuffled tracks to a new playlist.
+ * Shows the history controls for the modes that use them, and remembers the selected mode.
  */
-async function save_to_playlist() {
-    // Retrieve the shuffled tracks uris from the most recent shuffle
-    const uris = RECENT_SPOTIFY_SHUFFLED_TRACKS.map(({ uri }) => uri);
+function render_mode() {
+    const mode = document.getElementById('choose_mode').value;
+    localStorage.setItem('shuffle_mode', mode);
+    document.getElementById('history_section').style.display = SHUFFLE_MODES[mode].uses_history ? '' : 'none';
+}
 
-    // Retrieve the recently shuffled playlist
-    const playlists = await SPOTIFY_API.get_playlists();
-    const recent_playlist = playlists[RECENT_SPOTIFY_PLAYBACK_PLAYLIST_ID];
-
-    // Come up with a concise yet unique name for the shuffle results playlist
-    const date = new Date();
-    const day = date.getDate();
-    const hours = date.getHours() % 12 || 12;
-    const am_pm = date.getHours() >= 12 ? 'PM' : 'AM';
-    const minutes = date.getMinutes();
-    const month = MONTH_NAMES[date.getMonth()];
-    const day_prefix = get_month_date_prefix(day);
-    const name = `Shuffle Results From ${month.substring(0, 3)} ${day}${day_prefix}, ${hours}:${minutes} ${am_pm}`;
-
-    // Create the shuffle results playlist
-    let playlist;
+/**
+ * Imports the streaming history files selected by the user.
+ */
+async function import_history(input) {
+    const summary = document.getElementById('history_summary');
     try {
-        ui_render_save_button('Creating Playlist...', false);
-        playlist = await SPOTIFY_API.create_playlist(name, {
-            description: `True Shuffle generated results from the "${recent_playlist.name}" playlist with over ${recent_playlist.tracks.total} songs.`,
-            public: ARE_CREATED_PLAYLISTS_PUBLIC,
-        });
+        summary.innerText = 'Importing...';
+        await history_import(input.files);
     } catch (error) {
-        ui_render_save_button(UI_BUTTONS_TAGS.SAVE, true);
-        log('ERROR', 'Failed to create the shuffle results playlist.');
-        alert('Failed to create the shuffle results playlist.');
-        return console.log(error);
+        console.log(error);
+        alert(`Failed to import your history. ${error.message}`);
     }
+    // Allow the same files to be selected again
+    input.value = '';
+    ui_render_history_summary(await history_get_summary());
+}
 
-    // Set the shuffled tracks into the playlist
+/**
+ * Shuffles the selected playlist and overwrites the target playlist with the result.
+ */
+async function shuffle_to_playlist() {
+    const source_id = document.getElementById('choose_playlist').value;
+    const source = SPOTIFY_API._cache.playlists[source_id];
+    const mode = SHUFFLE_MODES[document.getElementById('choose_mode').value];
+    if (!source) return alert('Please choose a playlist.');
+    localStorage.setItem('source_playlist_id', source_id);
+    ui_render_application_message('', false);
+
+    let step = 'retrieve songs from Spotify';
+    let writing = false;
     try {
-        ui_render_save_button('Updating Playlist...', false);
-        await SPOTIFY_API.set_playlist_tracks(playlist.id, uris);
+        const options = {
+            cache: false,
+            on_progress: (progress, total) =>
+                ui_render_play_button(`Retrieving Songs... [${Math.min(progress, total)} / ${total}]`, false),
+        };
+        ui_render_play_button('Retrieving Songs...', false);
+        const all =
+            source_id === SPOTIFY_API._constants.LIKED_SONGS_PLAYLIST_ID
+                ? await SPOTIFY_API.get_liked_tracks(options)
+                : await SPOTIFY_API.get_playlist_tracks(source_id, options);
+
+        // Local files, podcast episodes and removed songs cannot be written to a playlist
+        const songs = all.filter(({ uri }) => uri?.startsWith('spotify:track:'));
+        if (!songs.length) return alert('No songs to shuffle. Please select a different playlist.');
+
+        let get_plays;
+        if (mode.uses_history) {
+            step = 'read your listening history';
+            await history_sync();
+            ui_render_history_summary(await history_get_summary());
+            get_plays = await history_get_lookup();
+        }
+        const shuffled = mode.order(songs, get_plays).slice(0, TARGET_PLAYLIST_MAX_TRACKS);
+
+        step = 'create the playlist';
+        ui_render_play_button('Saving...', false);
+        let target = find_target_playlist();
+        if (!target) {
+            target = await SPOTIFY_API.create_playlist(TARGET_PLAYLIST_NAME, { public: ARE_CREATED_PLAYLISTS_PUBLIC });
+            target.owner.me = true;
+            SPOTIFY_API._cache.playlists[target.id] = target;
+        }
+        localStorage.setItem('target_playlist_id', target.id);
+
+        step = 'save the songs';
+        writing = true;
+        await SPOTIFY_API.set_playlist_tracks(
+            target.id,
+            shuffled.map(({ uri }) => uri),
+            (progress, total) => ui_render_play_button(`Saving... [${progress} / ${total}]`, false)
+        );
+        writing = false;
+
+        // The description is only informative, so the shuffle still counts if it cannot be changed
+        await SPOTIFY_API.set_playlist_description(
+            target.id,
+            `${source.name}, ${mode.description}. Shuffled on ${new Date().toLocaleString()}.`
+        ).catch((error) => log('ERROR', `Failed to update the description. ${error.message}`));
+
+        ui_render_shuffled_songs(shuffled, get_plays);
+        const left_out = songs.length - shuffled.length;
+        ui_render_application_message(
+            `<strong>${escape_html(target.name)}</strong> now has ${shuffled.length} songs from
+            ${escape_html(source.name)}, ${mode.description}.<br>
+            ${left_out ? `${left_out} did not fit, as Spotify's limit is ${TARGET_PLAYLIST_MAX_TRACKS}.<br>` : ''}
+            Play it with Spotify's own shuffle turned off.`
+        );
     } catch (error) {
-        ui_render_save_button(UI_BUTTONS_TAGS.SAVE, true);
-        log('ERROR', 'Failed to store shuffled tracks into the playlist.');
-        alert('Failed to store shuffled tracks into the playlist.');
-        return console.log(error);
+        console.log(error);
+        const partial = writing ? ' The playlist may be incomplete, so shuffle again before playing it.' : '';
+        ui_render_application_message(escape_html(`Failed to ${step}. ${error.message}.${partial}`));
+    } finally {
+        ui_render_play_button('Shuffle', true);
     }
-
-    // Disable the UI button after the playlist has been successfully created
-    ui_render_save_button('', false, false);
-
-    // Render the application message to alert the user
-    ui_render_application_message(`Your shuffled music has been placed inside a new playlist called<br>
-    <strong>${name}</strong>.`);
 }
 
 /**
@@ -159,23 +159,22 @@ async function load_application() {
             name: 'Your Music / Liked Songs',
             description: 'The songs you liked on Spotify.',
             snapshot_id: total_liked_songs.toString(), // Use the total number of liked songs as the snapshot ID as we don't have a real snapshot ID for the liked songs playlist
-            tracks: {
-                total: total_liked_songs,
-            },
+            total: total_liked_songs,
             owner: {
                 me: true,
             },
         };
 
         // If the user has no playlists, display an error message
-        const identifiers = Object.keys(playlists);
+        const target = find_target_playlist();
+        const identifiers = Object.keys(playlists).filter((id) => id !== target?.id);
         if (identifiers.length === 0) throw 'No Playlists Found. Please Create Or Like A Playlist On Spotify.';
 
         // Sort the playlist identifiers based on personalization factors
         identifiers.sort((a, b) => {
-            const a_total_tracks = playlists[a].tracks.total;
+            const a_total_tracks = playlists[a].total;
             const a_owned_by_me = playlists[a].owner.me ? 1_000_000 : 0;
-            const b_total_tracks = playlists[b].tracks.total;
+            const b_total_tracks = playlists[b].total;
             const b_owned_by_me = playlists[b].owner.me ? 1_000_000 : 0;
             const a_is_liked_songs = a === SPOTIFY_API._constants.LIKED_SONGS_PLAYLIST_ID ? 100_000_000 : 0;
             const b_is_liked_songs = b === SPOTIFY_API._constants.LIKED_SONGS_PLAYLIST_ID ? 100_000_000 : 0;
@@ -209,25 +208,43 @@ async function load_application() {
 
             // Render the playlist as an option in the UI selector
             const playlist = playlists[id];
-            const playlist_songs = playlist.tracks.total;
+            const playlist_songs = playlist.total;
             const playlist_name = clamp_string(playlist.name || playlist.id || 'Unknown', 25);
             const playlist_author_name = clamp_string(
                 playlist.owner.display_name || playlist.owner.id || 'Unknown',
                 25
             );
             const playlist_owned_by_me = playlist.owner.me === true;
-            return `<option value="${playlist.id}">${playlist_name} - ${playlist_songs} Songs ${
-                playlist_owned_by_me ? '(By You)' : `(By ${playlist_author_name})`
+            return `<option value="${playlist.id}">${escape_html(playlist_name)} - ${playlist_songs} Songs ${
+                playlist_owned_by_me ? '(By You)' : `(By ${escape_html(playlist_author_name)})`
             }</option>`;
         });
 
-        // Render the devices in the UI selector
-        document.getElementById('choose_playlist').innerHTML = rendered.join('\n');
+        // Render the playlists in the UI selector, with the last used one selected
+        const choose_playlist = document.getElementById('choose_playlist');
+        choose_playlist.innerHTML = rendered.join('\n');
+        const last_source = localStorage.getItem('source_playlist_id');
+        if (identifiers.includes(last_source)) choose_playlist.value = last_source;
     } catch (error) {
         log('ERROR', 'Failed to retrieve Spotify playlists.');
         loading_message.innerText = 'Failed to retrieve Spotify playlists. Refresh the page to try again.';
         return console.log(error);
     }
+
+    // Render the shuffle modes, with the last used one selected
+    const choose_mode = document.getElementById('choose_mode');
+    choose_mode.innerHTML = Object.entries(SHUFFLE_MODES)
+        .map(([id, { label }]) => `<option value="${id}">${label}</option>`)
+        .join('\n');
+    const last_mode = localStorage.getItem('shuffle_mode');
+    if (SHUFFLE_MODES[last_mode]) choose_mode.value = last_mode;
+    render_mode();
+
+    // Log the latest plays on every visit, as Spotify forgets them after 50 more
+    history_sync()
+        .catch((error) => log('ERROR', `Failed to log the latest plays. ${error.message}`))
+        .then(history_get_summary)
+        .then(ui_render_history_summary);
 
     // Update the landing title with a more personalized message
     document.querySelector('.landing-title').innerText = `Welcome, ${profile.display_name}!`;
@@ -266,6 +283,12 @@ window.addEventListener('load', async () => {
     // Attempt to parse authorization code from Spotify OAuth callback
     log('STARTUP', 'Parsing authentication connection parameters from Spotify...');
     await auth_parse_connection_parameters();
+
+    // Ask for the permissions that were added since the user last connected
+    if (auth_has_outdated_scopes()) {
+        log('STARTUP', 'More permissions are needed than last time, redirecting to reconnect...');
+        return auth_connect_spotify();
+    }
 
     // Determine if a valid access token is available and load application
     if (auth_get_access_token()) return load_application();
